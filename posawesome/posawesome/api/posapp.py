@@ -100,21 +100,17 @@ def get_items(pos_profile):
     pos_profile = json.loads(pos_profile)
     price_list = pos_profile.get("selling_price_list")
 
-    item_groups_list = []
-    if pos_profile.get("item_groups"):
-        for group in pos_profile.get("item_groups"):
-            if not frappe.db.exists('Item Group', group.get("item_group")):
-                item_group = get_root_of(group.get("item_group"))
-                item_groups_list.append(item_group)
-            else:
-                item_groups_list.append(group.get("item_group"))
-
-    conditon = ""
-    if len(item_groups_list) > 0:
-        if len(item_groups_list) == 1:
-            conditon = "AND item_group = '{0}'".format(item_groups_list[0])
-        else:
-            conditon = "AND item_group in {0}".format(tuple(item_groups_list))
+    filter_by_group = bool(pos_profile.get("item_groups"))
+    item_groups_list = set()
+    for group in pos_profile.get("item_groups") or []:
+        group_name = group.get("item_group") if isinstance(group, dict) else None
+        item_group = None
+        if isinstance(group_name, str) and group_name:
+            item_group = frappe.db.exists("Item Group", group_name)
+        if not item_group:
+            item_group = get_root_of("Item Group")
+        if item_group:
+            item_groups_list.add(item_group)
 
     result = []
 
@@ -138,13 +134,13 @@ def get_items(pos_profile):
             disabled = 0
                 AND is_sales_item = 1
                 AND is_fixed_asset = 0
-                {0}
         ORDER BY
             name asc
-            """
-                               .format(
-                                   conditon
-                               ), as_dict=1)
+            """, as_dict=1)
+
+    if filter_by_group:
+        items_data = [
+            d for d in items_data if d.item_group in item_groups_list]
 
     if items_data:
         items = [d.item_code for d in items_data]
@@ -184,6 +180,8 @@ def get_items(pos_profile):
 
 def get_root_of(doctype):
     """Get root element of a DocType with a tree structure"""
+    if doctype not in ("Item Group",):
+        frappe.throw(_("Unsupported tree DocType"))
     result = frappe.db.sql("""select t1.name from `tab{0}` t1 where
 		(select count(*) from `tab{1}` t2 where
 			t2.lft < t1.lft and t2.rgt > t1.rgt) = 0
