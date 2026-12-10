@@ -212,12 +212,44 @@ def get_customer_names():
     return customers
 
 
+def validate_user_opening_shift(pos_opening_shift):
+    """Refuse unless `pos_opening_shift` is an open shift of the session user."""
+    shift = None
+    if pos_opening_shift:
+        shift = frappe.db.get_value(
+            "POS Opening Shift", pos_opening_shift,
+            ["user", "status", "docstatus", "pos_closing_shift"])
+    if not shift:
+        frappe.throw(_("POS Opening Shift not found"), frappe.PermissionError)
+    user, status, docstatus, pos_closing_shift = shift
+    if user != frappe.session.user or status != "Open" or cint(docstatus) != 1 or pos_closing_shift:
+        frappe.throw(
+            _("POS Opening Shift {0} is not your open shift").format(pos_opening_shift),
+            frappe.PermissionError)
+
+
+def get_shift_draft_invoice(name, permtype):
+    """Load a POS draft invoice once and authorize the caller on that object."""
+    invoice_doc = frappe.get_doc("Sales Invoice", name)
+    if cint(invoice_doc.docstatus) != 0 or invoice_doc.posa_is_printed:
+        frappe.throw(_("Invoice {0} is not an open draft").format(invoice_doc.name),
+                     frappe.PermissionError)
+    validate_user_opening_shift(invoice_doc.posa_pos_opening_shift)
+    invoice_doc.check_permission("write")
+    if permtype != "write":
+        invoice_doc.check_permission(permtype)
+    return invoice_doc
+
+
 @frappe.whitelist()
 def save_draft_invoice(data):
     data = json.loads(data)
+    if data.get("name") or data.get("doctype") != "Sales Invoice":
+        frappe.throw(_("Only new Sales Invoice drafts can be saved"), frappe.PermissionError)
+    validate_user_opening_shift(data.get("posa_pos_opening_shift"))
+    data["docstatus"] = 0
+    data["posa_is_printed"] = 0
     invoice_doc = frappe.get_doc(data)
-    invoice_doc.flags.ignore_permissions = True
-    frappe.flags.ignore_account_permission = True
     invoice_doc.set_missing_values()
     if invoice_doc.is_return and get_version() == 12:
         for payment in invoice_doc.payments:
@@ -233,9 +265,7 @@ def save_draft_invoice(data):
 @frappe.whitelist()
 def update_invoice(data):
     data = json.loads(data)
-    invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
-    invoice_doc.flags.ignore_permissions = True
-    frappe.flags.ignore_account_permission = True
+    invoice_doc = get_shift_draft_invoice(data.get("name"), "write")
     invoice_doc.customer = data.get("customer")
     invoice_doc.items = []
     invoice_doc.discount_amount = data.get("discount_amount")
@@ -253,29 +283,19 @@ def update_invoice(data):
 @frappe.whitelist()
 def submit_invoice(data):
     data = json.loads(data)
-    invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
-    if data.get("loyalty_amount") > 0:
+    invoice_doc = get_shift_draft_invoice(data.get("name"), "submit")
+    profile = frappe.get_doc("POS Profile", invoice_doc.pos_profile)
+    if flt(data.get("loyalty_amount")) > 0:
         invoice_doc.loyalty_amount = data.get("loyalty_amount")
         invoice_doc.redeem_loyalty_points = data.get("redeem_loyalty_points")
         invoice_doc.loyalty_points = data.get("loyalty_points")
-    payments = []
-    for payment in data.get("payments"):
-        for i in invoice_doc.payments:
-            if i.mode_of_payment == payment["mode_of_payment"]:
-                i.amount = payment["amount"]
-                i.base_amount = 0
-                if i.amount:
-                    payments.append(i)
-                break
-    if len(payments) == 0:
-        payments = [invoice_doc.payments[0]]
-    invoice_doc.payments = payments
-    invoice_doc.due_date = data.get("due_date")
-    invoice_doc.flags.ignore_permissions = True
-    frappe.flags.ignore_account_permission = True
+    set_invoice_payments(invoice_doc, profile, data.get("payments") or [])
+    if (profile.get("posa_allow_credit_sale") or profile.get("posa_allow_partial_payment")) \
+            and data.get("due_date"):
+        invoice_doc.due_date = data.get("due_date")
     invoice_doc.posa_is_printed = 1
     invoice_doc.save()
-    if frappe.get_value("POS Profile", invoice_doc.pos_profile, "posa_allow_submissions_in_background_job"):
+    if profile.get("posa_allow_submissions_in_background_job"):
         invoices_list = frappe.get_all("Sales Invoice", filters={
             "posa_pos_opening_shift": invoice_doc.posa_pos_opening_shift,
             "docstatus": 0,
@@ -292,8 +312,46 @@ def submit_invoice(data):
     }
 
 
+def set_invoice_payments(invoice_doc, profile, requested_payments):
+    """Rebuild payment rows from the profile's modes and the invoice total."""
+    allowed_modes = [p.mode_of_payment for p in (profile.get("payments") or [])]
+    requested = {}
+    for payment in requested_payments:
+        mode = payment.get("mode_of_payment")
+        if mode in allowed_modes:
+            requested[mode] = flt(payment.get("amount"))
+
+    rows = [row for row in (invoice_doc.payments or []) if row.mode_of_payment in allowed_modes]
+    if not rows:
+        frappe.throw(_("No allowed mode of payment on invoice {0}").format(invoice_doc.name))
+    default_row = next((row for row in rows if cint(getattr(row, "default", 0))), rows[0])
+
+    for row in rows:
+        row.amount = requested.get(row.mode_of_payment, 0)
+        row.base_amount = 0
+
+    if not invoice_doc.get("is_return"):
+        for row in rows:
+            if row.amount < 0:
+                frappe.throw(_("Payment amounts cannot be negative"))
+        paid = sum(row.amount for row in rows)
+        due = flt(invoice_doc.get("rounded_total") or invoice_doc.grand_total) \
+            - flt(invoice_doc.get("loyalty_amount"))
+        if not profile.get("posa_allow_partial_payment"):
+            if paid < due:
+                default_row.amount = flt(default_row.amount) + due - paid
+        elif not profile.get("posa_allow_credit_sale") and paid <= 0 < due:
+            frappe.throw(_("Please enter the amount paid"))
+
+    payments = [row for row in rows if row.amount]
+    invoice_doc.payments = payments or [default_row]
+
+
 def submit_in_background_job(kwargs):
     invoice_doc = frappe.get_doc("Sales Invoice", kwargs)
+    if cint(invoice_doc.docstatus) != 0:
+        return
+    invoice_doc.check_permission("submit")
     invoice_doc.submit()
 
 

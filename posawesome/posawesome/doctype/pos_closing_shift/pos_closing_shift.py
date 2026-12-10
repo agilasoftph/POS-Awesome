@@ -161,9 +161,15 @@ def make_closing_shift_from_opening(opening_shift):
 
 @frappe.whitelist()
 def submit_closing_shift(closing_shift):
+    from posawesome.posawesome.api.posapp import validate_user_opening_shift
+
     closing_shift = json.loads(closing_shift)
+    if closing_shift.get("doctype") != "POS Closing Shift" or closing_shift.get("name"):
+        frappe.throw(_("Only a new POS Closing Shift can be submitted"), frappe.PermissionError)
+    validate_user_opening_shift(closing_shift.get("pos_opening_shift"))
+    closing_shift["docstatus"] = 0
+    closing_shift["user"] = frappe.session.user
     closing_shift_doc = frappe.get_doc(closing_shift)
-    closing_shift_doc.flags.ignore_permissions = True
     closing_shift_doc.save()
     closing_shift_doc.submit()
     return closing_shift_doc.name
