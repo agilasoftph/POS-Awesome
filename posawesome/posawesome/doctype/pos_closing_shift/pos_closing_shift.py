@@ -82,17 +82,37 @@ def get_pos_invoices(pos_opening_shift):
     return data
 
 
+def get_open_opening_shift(opening_shift_name):
+    if not opening_shift_name:
+        frappe.throw(_("POS Opening Shift is required"), title=_("Invalid Opening Entry"))
+    opening_shift = frappe.get_doc("POS Opening Shift", opening_shift_name)
+    if opening_shift.docstatus != 1 or opening_shift.status != "Open" or opening_shift.pos_closing_shift:
+        frappe.throw(_("Selected POS Opening Shift should be open."), title=_("Invalid Opening Entry"))
+    return opening_shift
+
+
+def new_closing_shift(opening_shift):
+    closing_shift = frappe.new_doc("POS Closing Shift")
+    closing_shift.pos_opening_shift = opening_shift.name
+    closing_shift.period_start_date = opening_shift.period_start_date
+    closing_shift.period_end_date = frappe.utils.get_datetime()
+    closing_shift.pos_profile = opening_shift.pos_profile
+    closing_shift.user = opening_shift.user
+    closing_shift.company = opening_shift.company
+    return closing_shift
+
+
 @frappe.whitelist()
 def make_closing_shift_from_opening(opening_shift):
     opening_shift = json.loads(opening_shift)
-    submit_printed_invoices(opening_shift.get("name"))
-    closing_shift = frappe.new_doc("POS Closing Shift")
-    closing_shift.pos_opening_shift = opening_shift.get("name")
-    closing_shift.period_start_date = opening_shift.get("period_start_date")
-    closing_shift.period_end_date = frappe.utils.get_datetime()
-    closing_shift.pos_profile = opening_shift.get("pos_profile")
-    closing_shift.user = opening_shift.get("user")
-    closing_shift.company = opening_shift.get("company")
+    opening_shift = get_open_opening_shift(opening_shift.get("name"))
+    closing_shift = new_closing_shift(opening_shift)
+    closing_shift.check_permission("create")
+    return build_closing_shift(closing_shift, opening_shift)
+
+
+def build_closing_shift(closing_shift, opening_shift):
+    submit_printed_invoices(opening_shift.name)
     closing_shift.grand_total = 0
     closing_shift.net_total = 0
     closing_shift.total_quantity = 0
@@ -162,8 +182,18 @@ def make_closing_shift_from_opening(opening_shift):
 @frappe.whitelist()
 def submit_closing_shift(closing_shift):
     closing_shift = json.loads(closing_shift)
-    closing_shift_doc = frappe.get_doc(closing_shift)
-    closing_shift_doc.flags.ignore_permissions = True
+    opening_shift = get_open_opening_shift(closing_shift.get("pos_opening_shift"))
+    closing_shift_doc = new_closing_shift(opening_shift)
+    closing_shift_doc.check_permission("submit")
+    build_closing_shift(closing_shift_doc, opening_shift)
+
+    closing_amounts = {}
+    for row in closing_shift.get("payment_reconciliation") or []:
+        closing_amounts[row.get("mode_of_payment")] = flt(row.get("closing_amount"))
+    for row in closing_shift_doc.payment_reconciliation:
+        row.closing_amount = closing_amounts.get(row.mode_of_payment, 0)
+        row.difference = flt(row.expected_amount - row.closing_amount)
+
     closing_shift_doc.save()
     closing_shift_doc.submit()
     return closing_shift_doc.name
