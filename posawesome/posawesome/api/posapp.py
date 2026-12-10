@@ -215,8 +215,8 @@ def get_customer_names():
 @frappe.whitelist()
 def save_draft_invoice(data):
     data = json.loads(data)
+    data["doctype"] = "Sales Invoice"
     invoice_doc = frappe.get_doc(data)
-    invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.set_missing_values()
     if invoice_doc.is_return and get_version() == 12:
@@ -234,7 +234,6 @@ def save_draft_invoice(data):
 def update_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
-    invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.customer = data.get("customer")
     invoice_doc.items = []
@@ -271,7 +270,6 @@ def submit_invoice(data):
         payments = [invoice_doc.payments[0]]
     invoice_doc.payments = payments
     invoice_doc.due_date = data.get("due_date")
-    invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.posa_is_printed = 1
     invoice_doc.save()
