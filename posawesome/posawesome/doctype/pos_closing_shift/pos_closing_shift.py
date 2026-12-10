@@ -162,8 +162,34 @@ def make_closing_shift_from_opening(opening_shift):
 @frappe.whitelist()
 def submit_closing_shift(closing_shift):
     closing_shift = json.loads(closing_shift)
+    if not isinstance(closing_shift, dict):
+        frappe.throw(_("Invalid closing shift data"))
+    opening_shift = None
+    if closing_shift.get("pos_opening_shift"):
+        opening_shift = frappe.db.get_value(
+            "POS Opening Shift",
+            closing_shift.get("pos_opening_shift"),
+            ["name", "user", "pos_profile", "company", "status", "docstatus"],
+            as_dict=1,
+        )
+    if (
+        not opening_shift
+        or opening_shift.docstatus != 1
+        or opening_shift.status != "Open"
+        or opening_shift.user != frappe.session.user
+    ):
+        frappe.throw(_("You can only close your own open POS Opening Shift"), frappe.PermissionError)
+
+    for field in ("name", "docstatus", "owner", "amended_from", "__islocal"):
+        closing_shift.pop(field, None)
+    closing_shift.update({
+        "doctype": "POS Closing Shift",
+        "pos_opening_shift": opening_shift.name,
+        "user": opening_shift.user,
+        "pos_profile": opening_shift.pos_profile,
+        "company": opening_shift.company,
+    })
     closing_shift_doc = frappe.get_doc(closing_shift)
-    closing_shift_doc.flags.ignore_permissions = True
     closing_shift_doc.save()
     closing_shift_doc.submit()
     return closing_shift_doc.name
