@@ -157,16 +157,23 @@ def get_items(pos_profile):
         for d in item_prices_data:
             item_prices[d.item_code] = d
 
+        display_items_in_stock = pos_profile.get("posa_display_items_in_stock")
+        warehouse = pos_profile.get("warehouse")
+        if display_items_in_stock:
+            check_stock_read_permission(warehouse)
+            readable_items = set(d.name for d in frappe.get_list(
+                "Item", filters={"name": ["in", items]}, fields=["name"], limit_page_length=0))
+
         for item in items_data:
             item_code = item.item_code
             item_price = item_prices.get(item_code) or {}
             item_barcode = frappe.get_all("Item Barcode", filters={
                                           "parent": item_code}, fields=["barcode", "posa_uom"])
 
-            if pos_profile.get("posa_display_items_in_stock"):
+            if display_items_in_stock:
                 item_stock_qty = get_stock_availability(
-                    item_code, pos_profile.get("warehouse"))
-            if pos_profile.get("posa_display_items_in_stock") and (not item_stock_qty or item_stock_qty < 0):
+                    item_code, warehouse) if item_code in readable_items else 0
+            if display_items_in_stock and (not item_stock_qty or item_stock_qty < 0):
                 pass
             else:
                 row = {}
@@ -332,8 +339,12 @@ def get_items_details(pos_profile, items_data):
     result = []
 
     if len(items_data) > 0:
+        check_stock_read_permission(warehouse)
+        can_read_serials = frappe.has_permission("Serial No", "read")
+        can_read_batches = frappe.has_permission("Batch", "read")
         for item in items_data:
             item_code = item.get("item_code")
+            check_item_read_permission(item_code)
             item_stock_qty = get_stock_availability(item_code, warehouse)
             has_batch_no, has_serial_no = frappe.get_value(
                 "Item", item_code, ["has_batch_no", "has_serial_no"])
@@ -341,18 +352,23 @@ def get_items_details(pos_profile, items_data):
             uoms = frappe.get_all("UOM Conversion Detail", filters={
                 "parent": item_code}, fields=["uom", "conversion_factor"])
 
-            serial_no_data = frappe.get_all('Serial No', filters={
-                "item_code": item_code,
-                "status": "Active"
-            }, fields=["name as serial_no"])
+            serial_no_data = []
+            if can_read_serials:
+                serial_no_data = frappe.get_list('Serial No', filters={
+                    "item_code": item_code,
+                    "warehouse": warehouse,
+                    "status": "Active"
+                }, fields=["name as serial_no"], limit_page_length=0)
 
             batch_no_data = []
             from erpnext.stock.doctype.batch.batch import get_batch_qty
             batch_list = get_batch_qty(
-                warehouse=warehouse, item_code=item_code)
+                warehouse=warehouse, item_code=item_code) if can_read_batches else []
             for batch in batch_list:
                 if batch.qty > 0 and batch.batch_no:
                     batch_doc = frappe.get_doc("Batch", batch.batch_no)
+                    if batch_doc.get("item") != item_code or not frappe.has_permission("Batch", "read", doc=batch_doc):
+                        continue
                     if (str(batch_doc.expiry_date) > str(nowdate()) or batch_doc.expiry_date in ["", None]) and batch_doc.disabled == 0:
                         batch_no_data.append({
                             "batch_no": batch.batch_no,
@@ -380,6 +396,21 @@ def get_items_details(pos_profile, items_data):
 @frappe.whitelist()
 def get_item_detail(data, doc=None):
     return get_item_details(data, doc)
+
+
+def check_stock_read_permission(warehouse):
+    if not warehouse or not isinstance(warehouse, str) \
+            or not frappe.has_permission("Stock Ledger Entry", "read") \
+            or not frappe.has_permission("Warehouse", "read", doc=warehouse):
+        frappe.throw(_("Not permitted to read stock of warehouse {0}").format(
+            warehouse), frappe.PermissionError)
+
+
+def check_item_read_permission(item_code):
+    if not item_code or not isinstance(item_code, str) \
+            or not frappe.has_permission("Item", "read", doc=item_code):
+        frappe.throw(_("Not permitted to read item {0}").format(
+            item_code), frappe.PermissionError)
 
 
 def get_stock_availability(item_code, warehouse):
