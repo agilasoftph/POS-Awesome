@@ -402,7 +402,7 @@ def create_customer(customer_name, tax_id, mobile_no, email_id):
             "tax_id": tax_id,
             "mobile_no": mobile_no,
             "email_id": email_id,
-        }).insert(ignore_permissions=True)
+        }).insert()
         return customer
 
 
