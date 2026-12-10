@@ -7,9 +7,11 @@ import frappe
 import json
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import getdate, get_datetime, flt
+from frappe.utils import getdate, get_datetime, flt, cint
 from collections import defaultdict
 from erpnext.controllers.taxes_and_totals import get_itemised_tax_breakup_data
+
+MAX_INVOICE_DOCS = 50
 
 
 class POSClosingShift(Document):
@@ -66,7 +68,27 @@ def get_cashiers(doctype, txt, searchfield, start, page_len, filters):
 
 
 @frappe.whitelist()
-def get_pos_invoices(pos_opening_shift):
+def get_pos_invoices(pos_opening_shift, start=0, page_length=MAX_INVOICE_DOCS):
+    """Return one page of submitted invoices; the closing shift form requests pages until a short one."""
+    start = max(cint(start), 0)
+    page_length = min(max(cint(page_length) or MAX_INVOICE_DOCS, 1), MAX_INVOICE_DOCS)
+    submit_printed_invoices(pos_opening_shift, limit=page_length)
+    # Ordering by modified puts invoices submitted by a later page call after earlier pages.
+    data = frappe.db.sql("""
+	select
+		name
+	from
+		`tabSales Invoice`
+	where
+		docstatus = 1 and posa_pos_opening_shift = %s
+	order by modified asc, name asc
+	limit {0}, {1}
+	""".format(start, page_length), (pos_opening_shift), as_dict=1)
+
+    return [frappe.get_doc("Sales Invoice", d.name).as_dict() for d in data]
+
+
+def get_all_pos_invoices(pos_opening_shift):
     submit_printed_invoices(pos_opening_shift)
     data = frappe.db.sql("""
 	select
@@ -77,9 +99,7 @@ def get_pos_invoices(pos_opening_shift):
 		docstatus = 1 and posa_pos_opening_shift = %s
 	""", (pos_opening_shift), as_dict=1)
 
-    data = [frappe.get_doc("Sales Invoice", d.name).as_dict() for d in data]
-
-    return data
+    return [frappe.get_doc("Sales Invoice", d.name).as_dict() for d in data]
 
 
 @frappe.whitelist()
@@ -97,7 +117,7 @@ def make_closing_shift_from_opening(opening_shift):
     closing_shift.net_total = 0
     closing_shift.total_quantity = 0
 
-    invoices = get_pos_invoices(opening_shift.get("name"))
+    invoices = get_all_pos_invoices(opening_shift.get("name"))
 
     pos_transactions = []
     taxes = []
@@ -169,12 +189,12 @@ def submit_closing_shift(closing_shift):
     return closing_shift_doc.name
 
 
-def submit_printed_invoices(pos_opening_shift):
+def submit_printed_invoices(pos_opening_shift, limit=0):
     invoices_list = frappe.get_all("Sales Invoice", filters={
         "posa_pos_opening_shift": pos_opening_shift,
         "docstatus": 0,
         "posa_is_printed": 1
-    })
+    }, limit_page_length=limit)
     for invoice in invoices_list:
         invoice_doc = frappe.get_doc("Sales Invoice", invoice.name)
         invoice_doc.submit()
