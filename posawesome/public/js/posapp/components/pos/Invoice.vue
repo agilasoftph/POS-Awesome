@@ -306,14 +306,14 @@
                       <template v-slot:item="data">
                         <template>
                           <v-list-item-content>
-                            <v-list-item-title
-                              v-html="data.item.batch_no"
-                            ></v-list-item-title>
+                            <v-list-item-title>{{
+                              data.item.batch_no
+                            }}</v-list-item-title>
                             <v-list-item-subtitle
-                              v-html="
-                                `Available QTY  '${data.item.batch_qty}' - Expiry Date ${data.item.expiry_date}`
-                              "
-                            ></v-list-item-subtitle>
+                              >Available QTY '{{ data.item.batch_qty }}' -
+                              Expiry Date
+                              {{ data.item.expiry_date }}</v-list-item-subtitle
+                            >
                           </v-list-item-content>
                         </template>
                       </template>
