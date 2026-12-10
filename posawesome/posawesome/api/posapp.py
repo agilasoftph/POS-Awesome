@@ -212,11 +212,107 @@ def get_customer_names():
     return customers
 
 
+DRAFT_INVOICE_FIELDS = (
+    "customer",
+    "currency",
+    "naming_series",
+    "discount_amount",
+    "is_return",
+    "return_against",
+)
+DRAFT_INVOICE_ITEM_FIELDS = (
+    "item_code",
+    "qty",
+    "rate",
+    "uom",
+    "conversion_factor",
+    "serial_no",
+    "discount_percentage",
+    "discount_amount",
+    "batch_no",
+    "warehouse",
+)
+DRAFT_INVOICE_PAYMENT_FIELDS = (
+    "mode_of_payment",
+    "amount",
+    "default",
+)
+
+
+class UnsupportedDocTypeError(frappe.ValidationError, AttributeError):
+    pass
+
+
+def _pick(row, fields):
+    row = row or {}
+    return {field: row.get(field) for field in fields if field in row}
+
+
+def _pick_rows(rows, fields):
+    return [_pick(row, fields) for row in (rows or []) if isinstance(row, dict)]
+
+
+def _check_pos_profile_user(pos_profile):
+    if not pos_profile or not frappe.db.exists(
+        "POS Profile User", {"parent": pos_profile, "user": frappe.session.user}
+    ):
+        frappe.throw(
+            _("You are not assigned to POS Profile {0}").format(pos_profile),
+            frappe.PermissionError,
+        )
+
+
+def _get_open_shift(pos_opening_shift, pos_profile):
+    shift = None
+    if pos_opening_shift:
+        shift = frappe.db.get_value(
+            "POS Opening Shift",
+            pos_opening_shift,
+            ["name", "user", "pos_profile", "company", "status", "docstatus"],
+            as_dict=1,
+        )
+    if (
+        not shift
+        or cint(shift.docstatus) != 1
+        or shift.status != "Open"
+        or shift.pos_profile != pos_profile
+    ):
+        frappe.throw(
+            _("POS Opening Shift {0} is not open for POS Profile {1}").format(
+                pos_opening_shift, pos_profile
+            ),
+            frappe.PermissionError,
+        )
+    return shift
+
+
 @frappe.whitelist()
 def save_draft_invoice(data):
     data = json.loads(data)
-    invoice_doc = frappe.get_doc(data)
-    invoice_doc.flags.ignore_permissions = True
+    if not isinstance(data, dict):
+        frappe.throw(_("Invalid invoice data"))
+    if data.get("doctype", "Sales Invoice") != "Sales Invoice":
+        frappe.throw(_("Only Sales Invoice drafts can be saved"), UnsupportedDocTypeError)
+    if not frappe.has_permission("Sales Invoice", "create"):
+        frappe.throw(_("Not permitted to create Sales Invoice"), frappe.PermissionError)
+
+    pos_profile = data.get("pos_profile")
+    _check_pos_profile_user(pos_profile)
+    shift = _get_open_shift(data.get("posa_pos_opening_shift"), pos_profile)
+
+    invoice_data = _pick(data, DRAFT_INVOICE_FIELDS)
+    invoice_data.update({
+        "doctype": "Sales Invoice",
+        "docstatus": 0,
+        "is_pos": 1,
+        "pos_profile": pos_profile,
+        "company": frappe.get_value("POS Profile", pos_profile, "company"),
+        "posa_pos_opening_shift": shift.name,
+        "posa_is_printed": 1 if cint(data.get("posa_is_printed")) and shift.user == frappe.session.user else 0,
+        "items": _pick_rows(data.get("items"), DRAFT_INVOICE_ITEM_FIELDS),
+        "payments": _pick_rows(data.get("payments"), DRAFT_INVOICE_PAYMENT_FIELDS),
+    })
+    invoice_doc = frappe.get_doc(invoice_data)
     frappe.flags.ignore_account_permission = True
     invoice_doc.set_missing_values()
     if invoice_doc.is_return and get_version() == 12:
@@ -234,13 +330,16 @@ def save_draft_invoice(data):
 def update_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
-    invoice_doc.flags.ignore_permissions = True
+    if cint(invoice_doc.docstatus) != 0:
+        frappe.throw(_("Only draft invoices can be updated"))
+    invoice_doc.check_permission("write")
+    _check_pos_profile_user(invoice_doc.pos_profile)
     frappe.flags.ignore_account_permission = True
     invoice_doc.customer = data.get("customer")
     invoice_doc.items = []
     invoice_doc.discount_amount = data.get("discount_amount")
     invoice_doc.update({
-        "items": data.get("items")
+        "items": _pick_rows(data.get("items"), DRAFT_INVOICE_ITEM_FIELDS)
     })
     invoice_doc.set_missing_values()
     if invoice_doc.get("taxes"):
@@ -254,7 +353,17 @@ def update_invoice(data):
 def submit_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
-    if data.get("loyalty_amount") > 0:
+    if cint(invoice_doc.docstatus) != 0:
+        frappe.throw(_("Only draft invoices can be submitted"))
+    invoice_doc.check_permission("submit")
+    _check_pos_profile_user(invoice_doc.pos_profile)
+    shift = _get_open_shift(invoice_doc.posa_pos_opening_shift, invoice_doc.pos_profile)
+    if shift.user != frappe.session.user:
+        frappe.throw(
+            _("Only the owner of POS Opening Shift {0} can submit its invoices").format(shift.name),
+            frappe.PermissionError,
+        )
+    if flt(data.get("loyalty_amount")) > 0:
         invoice_doc.loyalty_amount = data.get("loyalty_amount")
         invoice_doc.redeem_loyalty_points = data.get("redeem_loyalty_points")
         invoice_doc.loyalty_points = data.get("loyalty_points")
@@ -271,7 +380,6 @@ def submit_invoice(data):
         payments = [invoice_doc.payments[0]]
     invoice_doc.payments = payments
     invoice_doc.due_date = data.get("due_date")
-    invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.posa_is_printed = 1
     invoice_doc.save()
@@ -402,7 +510,7 @@ def create_customer(customer_name, tax_id, mobile_no, email_id):
             "tax_id": tax_id,
             "mobile_no": mobile_no,
             "email_id": email_id,
-        }).insert(ignore_permissions=True)
+        }).insert()
         return customer
 
 
