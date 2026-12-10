@@ -10,8 +10,47 @@ from frappe import _
 from erpnext.accounts.party import get_party_account
 from erpnext.stock.get_item_details import get_item_details
 import json
+import time
 from frappe.utils.background_jobs import enqueue
 from posawesome import console
+
+
+MAX_ITEM_PAGE = 100
+MAX_DETAIL_ITEMS = 40
+MAX_INVOICE_DOCS = 50
+RATE_LIMIT_CALLS = 25
+RATE_LIMIT_SECONDS = 10
+
+_local_rate_counters = {}
+
+
+def check_rate_limit(method):
+    """Allow RATE_LIMIT_CALLS calls of `method` per user per RATE_LIMIT_SECONDS."""
+    key = "posa_rate_limit|{0}|{1}".format(method, frappe.session.user)
+    try:
+        cache = frappe.cache()
+        cache_key = cache.make_key(key)
+        count = cache.incr(cache_key)
+        if count == 1:
+            cache.expire(cache_key, RATE_LIMIT_SECONDS)
+    except Exception:
+        # Redis unavailable: still bound the caller within this worker.
+        now = time.time()
+        started, count = _local_rate_counters.get(key, (now, 0))
+        if now - started >= RATE_LIMIT_SECONDS:
+            started, count = now, 0
+        count += 1
+        _local_rate_counters[key] = (started, count)
+    if count > RATE_LIMIT_CALLS:
+        frappe.throw(_("Too many requests, please try again shortly."),
+                     frappe.TooManyRequestsError)
+
+
+def _bounded_page(start, page_length, maximum):
+    start = max(cint(start), 0)
+    page_length = cint(page_length) or maximum
+    page_length = min(max(page_length, 1), maximum)
+    return start, page_length
 
 
 @frappe.whitelist()
@@ -96,7 +135,9 @@ def update_opening_shift_data(data, pos_profile):
 
 
 @frappe.whitelist()
-def get_items(pos_profile):
+def get_items(pos_profile, start=0, page_length=MAX_ITEM_PAGE):
+    check_rate_limit("get_items")
+    start, page_length = _bounded_page(start, page_length, MAX_ITEM_PAGE)
     pos_profile = json.loads(pos_profile)
     price_list = pos_profile.get("selling_price_list")
 
@@ -110,11 +151,18 @@ def get_items(pos_profile):
                 item_groups_list.append(group.get("item_group"))
 
     conditon = ""
+    values = []
     if len(item_groups_list) > 0:
-        if len(item_groups_list) == 1:
-            conditon = "AND item_group = '{0}'".format(item_groups_list[0])
-        else:
-            conditon = "AND item_group in {0}".format(tuple(item_groups_list))
+        conditon = "AND item_group in ({0})".format(
+            ", ".join(["%s"] * len(item_groups_list)))
+        values.extend(item_groups_list)
+
+    # Filtering stock in SQL keeps each page full, so the client can stop at a short page.
+    if pos_profile.get("posa_display_items_in_stock"):
+        conditon += """ AND name in (
+            select item_code from `tabBin`
+            where warehouse = %s and actual_qty > 0)"""
+        values.append(pos_profile.get("warehouse"))
 
     result = []
 
@@ -141,10 +189,11 @@ def get_items(pos_profile):
                 {0}
         ORDER BY
             name asc
+        LIMIT {1}, {2}
             """
                                .format(
-                                   conditon
-                               ), as_dict=1)
+                                   conditon, start, page_length
+                               ), tuple(values), as_dict=1)
 
     if items_data:
         items = [d.item_code for d in items_data]
@@ -157,27 +206,25 @@ def get_items(pos_profile):
         for d in item_prices_data:
             item_prices[d.item_code] = d
 
+        item_barcodes = {}
+        for d in frappe.get_all("Item Barcode",
+                                filters={"parent": ["in", items]},
+                                fields=["parent", "barcode", "posa_uom"]):
+            item_barcodes.setdefault(d.parent, []).append(
+                {"barcode": d.barcode, "posa_uom": d.posa_uom})
+
         for item in items_data:
             item_code = item.item_code
             item_price = item_prices.get(item_code) or {}
-            item_barcode = frappe.get_all("Item Barcode", filters={
-                                          "parent": item_code}, fields=["barcode", "posa_uom"])
-
-            if pos_profile.get("posa_display_items_in_stock"):
-                item_stock_qty = get_stock_availability(
-                    item_code, pos_profile.get("warehouse"))
-            if pos_profile.get("posa_display_items_in_stock") and (not item_stock_qty or item_stock_qty < 0):
-                pass
-            else:
-                row = {}
-                row.update(item)
-                row.update({
-                    'rate': item_price.get('price_list_rate') or 0,
-                    'currency': item_price.get('currency') or pos_profile.get("currency"),
-                    'item_barcode': item_barcode or [],
-                    'actual_qty': 0,
-                })
-                result.append(row)
+            row = {}
+            row.update(item)
+            row.update({
+                'rate': item_price.get('price_list_rate') or 0,
+                'currency': item_price.get('currency') or pos_profile.get("currency"),
+                'item_barcode': item_barcodes.get(item_code) or [],
+                'actual_qty': 0,
+            })
+            result.append(row)
 
     return result
 
@@ -307,7 +354,7 @@ def get_draft_invoices(pos_opening_shift):
             "posa_is_printed": 0
         },
         fields=["name"],
-        limit_page_length=0,
+        limit_page_length=MAX_INVOICE_DOCS,
         order_by='customer'
     )
     data = []
@@ -326,8 +373,14 @@ def delete_invoice(invoice):
 
 @frappe.whitelist()
 def get_items_details(pos_profile, items_data):
+    check_rate_limit("get_items_details")
     pos_profile = json.loads(pos_profile)
     items_data = json.loads(items_data)
+    if not isinstance(items_data, list):
+        frappe.throw(_("Invalid items data"))
+    if len(items_data) > MAX_DETAIL_ITEMS:
+        frappe.throw(_("Item details can be loaded for at most {0} items at a time").format(
+            MAX_DETAIL_ITEMS))
     warehouse = pos_profile.get("warehouse")
     result = []
 
@@ -502,7 +555,7 @@ def search_invoices_for_return(invoice_name, company):
             "docstatus": 1
         },
         fields=["name"],
-        limit_page_length=0,
+        limit_page_length=MAX_INVOICE_DOCS,
         order_by='customer'
     )
     data = []

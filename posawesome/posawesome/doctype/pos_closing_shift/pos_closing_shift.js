@@ -46,18 +46,29 @@ frappe.ui.form.on('POS Closing Shift', {
 	},
 
 	get_pos_invoices (frm) {
-		frappe.call({
-			method: 'posawesome.posawesome.doctype.pos_closing_shift.pos_closing_shift.get_pos_invoices',
-			args: {
-				pos_opening_shift: frm.doc.pos_opening_shift,
-			},
-			callback: (r) => {
-				let pos_docs = r.message;
-				set_form_data(pos_docs, frm);
-				refresh_fields(frm);
-				set_html_data(frm);
-			}
-		});
+		// Must match MAX_INVOICE_DOCS in pos_closing_shift.py.
+		const page_length = 50;
+		const load_page = (start) => {
+			frappe.call({
+				method: 'posawesome.posawesome.doctype.pos_closing_shift.pos_closing_shift.get_pos_invoices',
+				args: {
+					pos_opening_shift: frm.doc.pos_opening_shift,
+					start: start,
+					page_length: page_length,
+				},
+				callback: (r) => {
+					let pos_docs = r.message || [];
+					set_form_data(pos_docs, frm);
+					if (pos_docs.length === page_length) {
+						load_page(start + page_length);
+						return;
+					}
+					refresh_fields(frm);
+					set_html_data(frm);
+				}
+			});
+		};
+		load_page(0);
 	}
 });
 

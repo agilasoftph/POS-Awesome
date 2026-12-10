@@ -177,21 +177,30 @@ export default {
         vm.items = JSON.parse(localStorage.getItem('items_storage'));
         vm.loading = false;
       }
-      frappe.call({
-        method: 'posawesome.posawesome.api.posapp.get_items',
-        args: { pos_profile: vm.pos_profile },
-        callback: function (r) {
-          if (r.message) {
-            vm.items = r.message;
+      // Must match MAX_ITEM_PAGE and stay under the per-user rate limit in posapp.py.
+      const page_length = 100;
+      const loaded = [];
+      const load_page = (start) => {
+        frappe.call({
+          method: 'posawesome.posawesome.api.posapp.get_items',
+          args: { pos_profile: vm.pos_profile, start: start, page_length: page_length },
+          callback: function (r) {
+            const page = r.message || [];
+            loaded.push(...page);
+            if (page.length === page_length) {
+              setTimeout(() => load_page(start + page_length), 500);
+              return;
+            }
+            vm.items = loaded;
             vm.loading = false;
-            console.log('loadItmes');
             if (vm.pos_profile.posa_local_storage) {
               localStorage.setItem('items_storage', '');
-              localStorage.setItem('items_storage', JSON.stringify(r.message));
+              localStorage.setItem('items_storage', JSON.stringify(loaded));
             }
-          }
-        },
-      });
+          },
+        });
+      };
+      load_page(0);
     },
     get_items_groups() {
       if (!this.pos_profile) {
@@ -291,6 +300,7 @@ export default {
               const updated_item = r.message.find(
                 (element) => element.item_code == item.item_code
               );
+              if (!updated_item) return;
               item.actual_qty = updated_item.actual_qty;
               item.serial_no_data = updated_item.serial_no_data;
               item.batch_no_data = updated_item.batch_no_data;
@@ -350,7 +360,7 @@ export default {
         filtred_group_list = this.items;
       }
       if (!this.search || this.search.length < 3) {
-        return (filtred_list = filtred_group_list.slice(0, 50));
+        return (filtred_list = filtred_group_list.slice(0, 40));
       } else if (this.search) {
         filtred_list = filtred_group_list.filter((item) => {
           let found = false;
@@ -373,7 +383,8 @@ export default {
           }
         }
       }
-      return filtred_list.slice(0, 50);
+      // get_items_details accepts at most 40 items per call.
+      return filtred_list.slice(0, 40);
     },
     debounce_search: {
       get() {

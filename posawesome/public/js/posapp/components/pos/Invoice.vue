@@ -947,6 +947,14 @@ export default {
       if (!items.length > 0) {
         return;
       }
+      // get_items_details accepts at most 40 items per call.
+      const chunk_size = 40;
+      if (items.length > chunk_size) {
+        for (let i = 0; i < items.length; i += chunk_size) {
+          this.update_items_details(items.slice(i, i + chunk_size));
+        }
+        return;
+      }
       const vm = this;
       frappe.call({
         method: 'posawesome.posawesome.api.posapp.get_items_details',
@@ -960,6 +968,7 @@ export default {
               const updated_item = r.message.find(
                 (element) => element.item_id == item.item_id
               );
+              if (!updated_item) return;
               item.actual_qty = updated_item.actual_qty;
               item.serial_no_data = updated_item.serial_no_data;
               item.batch_no_data = updated_item.batch_no_data;
