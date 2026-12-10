@@ -203,11 +203,12 @@ def get_items_groups():
 
 @frappe.whitelist()
 def get_customer_names():
-    customers = frappe.db.sql("""
-        select name, mobile_no, email_id, tax_id, customer_name
-        from `tabCustomer`
-        order by name
-        LIMIT 0, 10000 """, as_dict=1)
+    customers = frappe.get_list(
+        "Customer",
+        fields=["name", "mobile_no", "email_id", "tax_id", "customer_name"],
+        order_by="name",
+        limit_page_length=10000,
+    )
 
     return customers
 
