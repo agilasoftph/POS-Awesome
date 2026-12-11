@@ -451,27 +451,31 @@ def get_items_from_barcode(selling_price_list, currency, barcode):
 
 @frappe.whitelist()
 def set_customer_info(fieldname, customer, value=""):
-    if fieldname == 'loyalty_program':
-        frappe.db.set_value('Customer', customer, 'loyalty_program', value)
+    # All changes go through this one loaded document so that the permission
+    # check and the writes apply to the same customer.
+    customer_doc = frappe.get_doc('Customer', customer)
+    customer_doc.check_permission('write')
 
-    contact = frappe.get_cached_value(
-        'Customer', customer, 'customer_primary_contact') or ""
+    if fieldname == 'loyalty_program':
+        customer_doc.loyalty_program = value
+
+    contact = customer_doc.get('customer_primary_contact') or ""
 
     if contact:
         contact_doc = frappe.get_doc('Contact', contact)
         if fieldname == 'email_id':
             contact_doc.set(
                 'email_ids', [{'email_id': value, 'is_primary': 1}])
-            frappe.db.set_value('Customer', customer, 'email_id', value)
+            customer_doc.email_id = value
         elif fieldname == 'mobile_no':
             contact_doc.set(
                 'phone_nos', [{'phone': value, 'is_primary_mobile_no': 1}])
-            frappe.db.set_value('Customer', customer, 'mobile_no', value)
+            customer_doc.mobile_no = value
         contact_doc.save()
 
     else:
         contact_doc = frappe.new_doc('Contact')
-        contact_doc.first_name = customer
+        contact_doc.first_name = customer_doc.name
         contact_doc.is_primary_contact = 1
         contact_doc.is_billing_contact = 1
         if fieldname == "mobile_no":
@@ -483,13 +487,14 @@ def set_customer_info(fieldname, customer, value=""):
 
         contact_doc.append("links", {
             "link_doctype": "Customer",
-            "link_name": customer
+            "link_name": customer_doc.name
         })
 
         contact_doc.flags.ignore_mandatory = True
         contact_doc.save()
-        frappe.set_value("Customer", customer,
-                         "customer_primary_contact", contact_doc.name)
+        customer_doc.customer_primary_contact = contact_doc.name
+
+    customer_doc.save()
 
 
 @frappe.whitelist()
