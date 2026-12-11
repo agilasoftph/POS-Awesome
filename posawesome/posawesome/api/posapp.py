@@ -212,13 +212,122 @@ def get_customer_names():
     return customers
 
 
+def get_invoice_pos_profile(invoice_doc, check_user=True):
+    if not invoice_doc.get("pos_profile"):
+        frappe.throw(_("POS Profile is required"))
+    pos_profile = frappe.get_doc("POS Profile", invoice_doc.pos_profile)
+    allowed_users = [row.get("user")
+                     for row in (pos_profile.get("applicable_for_users") or [])]
+    if check_user and allowed_users and frappe.session.user not in allowed_users:
+        frappe.throw(_("You are not allowed to use POS Profile {0}").format(
+            pos_profile.name))
+    return pos_profile
+
+
+def get_reference_rate(item, price_list):
+    """Price the register would show for this row, from stored data only."""
+    rate = None
+    if item.get("batch_no"):
+        rate = frappe.get_value("Batch", item.batch_no, "posa_btach_price")
+    if not flt(rate) and price_list:
+        rate = frappe.get_value(
+            "Item Price",
+            {"item_code": item.item_code, "price_list": price_list},
+            "price_list_rate",
+        )
+    if rate is None:
+        return None
+
+    conversion_factor = 1
+    if item.get("uom"):
+        uoms = frappe.get_all(
+            "UOM Conversion Detail",
+            filters={"parent": item.item_code, "uom": item.uom},
+            fields=["conversion_factor"],
+        )
+        if uoms:
+            conversion_factor = flt(uoms[0].get("conversion_factor")) or 1
+    return flt(rate) * conversion_factor
+
+
+def validate_pos_pricing(invoice_doc, pos_profile):
+    """Enforce the register's rate lock and discount cap on the server.
+
+    pos_profile must be the stored profile of the stored invoice, never one
+    taken from the request.
+    """
+    items = invoice_doc.get("items") or []
+
+    if cint(invoice_doc.get("is_return")):
+        if not invoice_doc.get("return_against"):
+            frappe.throw(_("Return invoice must reference the original invoice"))
+        for item in items:
+            if flt(item.qty) > 0:
+                frappe.throw(_("Return invoice cannot contain sold items"))
+        return
+
+    allow_rate_edit = cint(pos_profile.get("posa_allow_user_to_edit_rate"))
+    allow_item_discount = cint(
+        pos_profile.get("posa_allow_user_to_edit_item_discount"))
+
+    price_list = None
+    if invoice_doc.get("customer"):
+        price_list = frappe.get_value(
+            "Customer", invoice_doc.customer, "default_price_list")
+    price_list = price_list or pos_profile.get("selling_price_list")
+
+    gross = 0.0
+    for item in items:
+        if flt(item.qty) < 0:
+            frappe.throw(_("Quantity cannot be negative"))
+        if flt(item.rate) < 0:
+            frappe.throw(_("Rate cannot be negative"))
+
+        if not allow_rate_edit and not allow_item_discount:
+            if flt(item.get("discount_percentage")) or flt(item.get("discount_amount")):
+                frappe.throw(
+                    _("Item discount is not allowed for {0}").format(item.item_code))
+            if flt(item.get("margin_rate_or_amount")) < 0:
+                frappe.throw(
+                    _("Negative margin is not allowed for {0}").format(item.item_code))
+            reference_rate = get_reference_rate(item, price_list)
+            if reference_rate is not None:
+                precision = item.precision("rate")
+                floor = flt(reference_rate, precision)
+                if flt(item.rate, precision) < floor or (
+                    item.get("price_list_rate") not in (None, "")
+                    and flt(item.price_list_rate, precision) < floor
+                ):
+                    frappe.throw(
+                        _("Rate of {0} cannot be lower than {1}").format(
+                            item.item_code, floor))
+
+        gross += flt(item.qty) * flt(item.rate)
+
+    discount = flt(invoice_doc.get("discount_amount"))
+    if flt(invoice_doc.get("additional_discount_percentage")):
+        discount = gross * \
+            flt(invoice_doc.additional_discount_percentage) / 100.0
+    if discount <= 0:
+        return
+    if not cint(pos_profile.get("posa_allow_user_to_edit_additional_discount")):
+        frappe.throw(_("Additional discount is not allowed"))
+    max_discount = flt(pos_profile.get("posa_max_discount_allowed"))
+    subtotal = gross - discount
+    if subtotal <= 0 or flt((discount / subtotal) * 100, 6) > max_discount:
+        frappe.throw(
+            _("The discount should not be higher than {0}%").format(max_discount))
+
+
 @frappe.whitelist()
 def save_draft_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc(data)
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
+    pos_profile = get_invoice_pos_profile(invoice_doc)
     invoice_doc.set_missing_values()
+    invoice_doc.pos_profile = pos_profile.name
     if invoice_doc.is_return and get_version() == 12:
         for payment in invoice_doc.payments:
             if payment.default == 1:
@@ -226,6 +335,7 @@ def save_draft_invoice(data):
     if invoice_doc.get("taxes"):
         for tax in invoice_doc.taxes:
             tax.included_in_print_rate = 1
+    validate_pos_pricing(invoice_doc, pos_profile)
     invoice_doc.save()
     return invoice_doc
 
@@ -234,6 +344,9 @@ def save_draft_invoice(data):
 def update_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
+    if invoice_doc.docstatus != 0:
+        frappe.throw(_("Only draft invoices can be updated"))
+    pos_profile = get_invoice_pos_profile(invoice_doc)
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.customer = data.get("customer")
@@ -243,9 +356,11 @@ def update_invoice(data):
         "items": data.get("items")
     })
     invoice_doc.set_missing_values()
+    invoice_doc.pos_profile = pos_profile.name
     if invoice_doc.get("taxes"):
         for tax in invoice_doc.taxes:
             tax.included_in_print_rate = 1
+    validate_pos_pricing(invoice_doc, pos_profile)
     invoice_doc.save()
     return invoice_doc
 
@@ -254,6 +369,8 @@ def update_invoice(data):
 def submit_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
+    pos_profile = get_invoice_pos_profile(invoice_doc)
+    validate_pos_pricing(invoice_doc, pos_profile)
     if data.get("loyalty_amount") > 0:
         invoice_doc.loyalty_amount = data.get("loyalty_amount")
         invoice_doc.redeem_loyalty_points = data.get("redeem_loyalty_points")
@@ -275,7 +392,7 @@ def submit_invoice(data):
     frappe.flags.ignore_account_permission = True
     invoice_doc.posa_is_printed = 1
     invoice_doc.save()
-    if frappe.get_value("POS Profile", invoice_doc.pos_profile, "posa_allow_submissions_in_background_job"):
+    if pos_profile.get("posa_allow_submissions_in_background_job"):
         invoices_list = frappe.get_all("Sales Invoice", filters={
             "posa_pos_opening_shift": invoice_doc.posa_pos_opening_shift,
             "docstatus": 0,
@@ -294,6 +411,8 @@ def submit_invoice(data):
 
 def submit_in_background_job(kwargs):
     invoice_doc = frappe.get_doc("Sales Invoice", kwargs)
+    validate_pos_pricing(
+        invoice_doc, get_invoice_pos_profile(invoice_doc, check_user=False))
     invoice_doc.submit()
 
 
