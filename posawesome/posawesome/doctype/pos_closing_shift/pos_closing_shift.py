@@ -65,29 +65,46 @@ def get_cashiers(doctype, txt, searchfield, start, page_len, filters):
     return [c['user'] for c in cashiers_list]
 
 
+def get_authorized_opening_shift(pos_opening_shift):
+    opening_shift = frappe.get_doc("POS Opening Shift", pos_opening_shift)
+    if opening_shift.get("user") != frappe.session.user and not frappe.has_permission(
+            "POS Opening Shift", "read", opening_shift):
+        frappe.throw(_("Not permitted"), frappe.PermissionError)
+    return opening_shift
+
+
+def get_shift_invoices(opening_shift):
+    invoices_list = frappe.get_list(
+        "Sales Invoice",
+        filters={
+            "posa_pos_opening_shift": opening_shift.name,
+            "docstatus": 1
+        },
+        fields=["name"],
+        limit_page_length=0
+    )
+    data = []
+    for invoice in invoices_list:
+        invoice_doc = frappe.get_doc("Sales Invoice", invoice["name"])
+        invoice_doc.check_permission("read")
+        data.append(invoice_doc.as_dict())
+    return data
+
+
 @frappe.whitelist()
 def get_pos_invoices(pos_opening_shift):
-    submit_printed_invoices(pos_opening_shift)
-    data = frappe.db.sql("""
-	select
-		name
-	from
-		`tabSales Invoice`
-	where
-		docstatus = 1 and posa_pos_opening_shift = %s
-	""", (pos_opening_shift), as_dict=1)
-
-    data = [frappe.get_doc("Sales Invoice", d.name).as_dict() for d in data]
-
-    return data
+    opening_shift = get_authorized_opening_shift(pos_opening_shift)
+    submit_printed_invoices(opening_shift.name)
+    return get_shift_invoices(opening_shift)
 
 
 @frappe.whitelist()
 def make_closing_shift_from_opening(opening_shift):
     opening_shift = json.loads(opening_shift)
-    submit_printed_invoices(opening_shift.get("name"))
+    opening_shift = get_authorized_opening_shift(opening_shift.get("name"))
+    submit_printed_invoices(opening_shift.name)
     closing_shift = frappe.new_doc("POS Closing Shift")
-    closing_shift.pos_opening_shift = opening_shift.get("name")
+    closing_shift.pos_opening_shift = opening_shift.name
     closing_shift.period_start_date = opening_shift.get("period_start_date")
     closing_shift.period_end_date = frappe.utils.get_datetime()
     closing_shift.pos_profile = opening_shift.get("pos_profile")
@@ -97,12 +114,12 @@ def make_closing_shift_from_opening(opening_shift):
     closing_shift.net_total = 0
     closing_shift.total_quantity = 0
 
-    invoices = get_pos_invoices(opening_shift.get("name"))
+    invoices = get_shift_invoices(opening_shift)
 
     pos_transactions = []
     taxes = []
     payments = []
-    for detail in opening_shift.get("balance_details"):
+    for detail in opening_shift.get("balance_details") or []:
         payments.append(frappe._dict({
             'mode_of_payment': detail.get("mode_of_payment"),
             'opening_amount': detail.get("amount") or 0,
