@@ -318,10 +318,44 @@ def get_draft_invoices(pos_opening_shift):
 
 @frappe.whitelist()
 def delete_invoice(invoice):
-    if frappe.get_value("Sales Invoice", invoice, "posa_is_printed"):
-        frappe.throw(_("This invoice {0} cannot be deleted".format(invoice)))
-    frappe.delete_doc("Sales Invoice", invoice, force=1)
-    return "Inovice {0} Deleted".format(invoice)
+    not_allowed = _("This invoice {0} cannot be deleted").format(invoice)
+
+    open_shifts = frappe.db.get_all("POS Opening Shift",
+                                    filters={
+                                        "user": frappe.session.user,
+                                        "pos_closing_shift": ["in", ["", None]],
+                                        "docstatus": 1,
+                                        "status": "Open"
+                                    },
+                                    fields=["name", "pos_profile"])
+    open_shifts = {s.name: s for s in open_shifts}
+
+    invoice_doc = frappe.get_doc("Sales Invoice", invoice)
+    shift = open_shifts.get(invoice_doc.posa_pos_opening_shift)
+    if (
+        not shift
+        or cint(invoice_doc.docstatus) != 0
+        or cint(invoice_doc.posa_is_printed)
+        or not frappe.get_value("POS Profile", shift.pos_profile, "posa_allow_delete")
+    ):
+        frappe.throw(not_allowed)
+    if not invoice_doc.has_permission("delete"):
+        frappe.throw(not_allowed, frappe.PermissionError)
+
+    # delete_doc reloads the invoice by name, so lock the row and refuse if it
+    # no longer matches the version that was authorized above.
+    locked = frappe.db.sql("""
+        select name
+        from `tabSales Invoice`
+        where posa_pos_opening_shift = %s and name = %s
+            and docstatus = 0 and posa_is_printed = 0 and modified = %s
+        for update
+        """, (shift.name, invoice_doc.name, invoice_doc.get("modified")), as_dict=1)
+    if invoice_doc.name not in [row.name for row in locked]:
+        frappe.throw(not_allowed)
+
+    frappe.delete_doc("Sales Invoice", invoice_doc.name)
+    return "Inovice {0} Deleted".format(invoice_doc.name)
 
 
 @frappe.whitelist()

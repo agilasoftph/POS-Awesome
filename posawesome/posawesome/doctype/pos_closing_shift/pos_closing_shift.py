@@ -49,7 +49,7 @@ class POSClosingShift(Document):
                 """, (self.pos_opening_shift), as_dict=1)
 
             for invoice in data:
-                frappe.delete_doc("Sales Invoice", invoice.name, force=1)
+                frappe.delete_doc("Sales Invoice", invoice.name)
 
     def get_payment_reconciliation_details(self):
         currency = frappe.get_cached_value(
