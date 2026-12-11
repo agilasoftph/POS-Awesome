@@ -43,6 +43,8 @@ def get_opening_dialog_data():
 def create_opening_voucher(pos_profile, company, balance_details):
     balance_details = json.loads(balance_details)
 
+    data = get_opening_shift_data(pos_profile)
+
     new_pos_opening = frappe.get_doc({
         'doctype': 'POS Opening Shift',
         "period_start_date": frappe.utils.get_datetime(),
@@ -54,45 +56,51 @@ def create_opening_voucher(pos_profile, company, balance_details):
     new_pos_opening.set("balance_details", balance_details)
     new_pos_opening.submit()
 
-    data = {}
     data["pos_opening_shift"] = new_pos_opening.as_dict()
-    update_opening_shift_data(data, new_pos_opening.pos_profile)
     return data
 
 
 @frappe.whitelist()
-def check_opening_shift(user):
-    open_vouchers = frappe.db.get_all("POS Opening Shift",
-                                      filters={
-                                          "user": user,
-                                          "pos_closing_shift": ["in", ["", None]],
-                                          "docstatus": 1,
-                                          "status": "Open"
-                                      },
-                                      fields=["name",
-                                              "pos_profile"],
-                                      order_by="period_start_date desc"
-                                      )
+def check_opening_shift(user=None):
+    # The client still sends `user`; the shift is always the session user's.
+    session_user = frappe.session.user
+    open_vouchers = frappe.get_list("POS Opening Shift",
+                                    filters={
+                                        "user": session_user,
+                                        "pos_closing_shift": ["in", ["", None]],
+                                        "docstatus": 1,
+                                        "status": "Open"
+                                    },
+                                    fields=["name"],
+                                    order_by="period_start_date desc"
+                                    )
     data = ""
     if len(open_vouchers) > 0:
-        data = {}
-        data["pos_opening_shift"] = frappe.get_doc(
+        opening_shift = frappe.get_doc(
             "POS Opening Shift", open_vouchers[0]["name"])
-        update_opening_shift_data(data, open_vouchers[0]["pos_profile"])
+        opening_shift.check_permission("read")
+        if opening_shift.user != session_user:
+            raise frappe.PermissionError
+        data = get_opening_shift_data(opening_shift.pos_profile)
+        data["pos_opening_shift"] = opening_shift
     return data
 
 
-def update_opening_shift_data(data, pos_profile):
-    data["pos_profile"] = frappe.get_doc(
-        "POS Profile", pos_profile)
-    data["company"] = frappe.get_doc(
-        "Company", data["pos_profile"].company)
-    allow_negative_stock = frappe.get_value(
-        "Stock Settings", None, "allow_negative_stock")
-    data["stock_settings"] = {}
-    data["stock_settings"].update({
-        "allow_negative_stock": allow_negative_stock
-    })
+def get_opening_shift_data(pos_profile):
+    pos_profile_doc = frappe.get_doc("POS Profile", pos_profile)
+    pos_profile_doc.check_permission("read")
+    company = frappe.get_doc("Company", pos_profile_doc.company)
+    company.check_permission("read")
+
+    data = {
+        "pos_profile": pos_profile_doc,
+        "company": company,
+        "stock_settings": {},
+    }
+    if frappe.has_permission("Stock Settings", "read"):
+        data["stock_settings"]["allow_negative_stock"] = frappe.get_value(
+            "Stock Settings", None, "allow_negative_stock")
+    return data
 
 
 @frappe.whitelist()
