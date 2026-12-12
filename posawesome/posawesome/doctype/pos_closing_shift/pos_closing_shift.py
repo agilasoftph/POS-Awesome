@@ -10,6 +10,7 @@ from frappe.model.document import Document
 from frappe.utils import getdate, get_datetime, flt
 from collections import defaultdict
 from erpnext.controllers.taxes_and_totals import get_itemised_tax_breakup_data
+from posawesome.posawesome.api.posapp import validate_payment_policy
 
 
 class POSClosingShift(Document):
@@ -177,4 +178,5 @@ def submit_printed_invoices(pos_opening_shift):
     })
     for invoice in invoices_list:
         invoice_doc = frappe.get_doc("Sales Invoice", invoice.name)
+        validate_payment_policy(invoice_doc)
         invoice_doc.submit()

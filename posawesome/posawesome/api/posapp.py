@@ -270,11 +270,14 @@ def submit_invoice(data):
     if len(payments) == 0:
         payments = [invoice_doc.payments[0]]
     invoice_doc.payments = payments
+    validate_payment_policy(invoice_doc)
     invoice_doc.due_date = data.get("due_date")
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.posa_is_printed = 1
     invoice_doc.save()
+    # save() recomputes payment and loyalty amounts, so check the stored values too.
+    validate_payment_policy(invoice_doc)
     if frappe.get_value("POS Profile", invoice_doc.pos_profile, "posa_allow_submissions_in_background_job"):
         invoices_list = frappe.get_all("Sales Invoice", filters={
             "posa_pos_opening_shift": invoice_doc.posa_pos_opening_shift,
@@ -294,7 +297,35 @@ def submit_invoice(data):
 
 def submit_in_background_job(kwargs):
     invoice_doc = frappe.get_doc("Sales Invoice", kwargs)
+    validate_payment_policy(invoice_doc)
     invoice_doc.submit()
+
+
+def validate_payment_policy(invoice_doc):
+    """Enforce the POS Profile's partial payment and credit sale settings
+    on the payments of the stored invoice, never on client supplied totals."""
+    allow_partial, allow_credit = frappe.get_value(
+        "POS Profile",
+        invoice_doc.pos_profile,
+        ["posa_allow_partial_payment", "posa_allow_credit_sale"]
+    ) or (0, 0)
+
+    paid_amount = 0.0
+    for payment in invoice_doc.payments:
+        paid_amount += flt(payment.amount)
+    if cint(invoice_doc.redeem_loyalty_points) and flt(invoice_doc.loyalty_amount):
+        paid_amount += flt(invoice_doc.loyalty_amount) / \
+            (flt(invoice_doc.conversion_rate) or 1)
+    paid_amount = flt(paid_amount, 6)
+    grand_total = flt(invoice_doc.grand_total, 6)
+
+    if not cint(invoice_doc.is_return) and paid_amount < 0:
+        frappe.throw(_("Payments not correct"))
+    if paid_amount < grand_total:
+        if not cint(allow_partial):
+            frappe.throw(_("The amount paid is not complete"))
+        if not cint(allow_credit) and paid_amount == 0:
+            frappe.throw(_("Please enter the amount paid"))
 
 
 @frappe.whitelist()
