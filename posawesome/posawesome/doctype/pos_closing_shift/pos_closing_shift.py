@@ -7,7 +7,8 @@ import frappe
 import json
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import getdate, get_datetime, flt
+from frappe.utils import getdate, get_datetime, flt, cint
+from six import string_types
 from collections import defaultdict
 from erpnext.controllers.taxes_and_totals import get_itemised_tax_breakup_data
 
@@ -60,9 +61,30 @@ class POSClosingShift(Document):
 
 @frappe.whitelist()
 def get_cashiers(doctype, txt, searchfield, start, page_len, filters):
-    cashiers_list = frappe.get_all(
-        "POS Profile User", filters=filters, fields=['user'])
-    return [c['user'] for c in cashiers_list]
+    filters = frappe.parse_json(filters) if filters else {}
+    pos_profile = filters.get("parent") if isinstance(filters, dict) else None
+    if not pos_profile or not isinstance(pos_profile, string_types):
+        return []
+
+    try:
+        profile_doc = frappe.get_doc("POS Profile", pos_profile)
+    except frappe.DoesNotExistError:
+        return []
+    if not profile_doc.has_permission("read"):
+        frappe.throw(_("Not permitted"), frappe.PermissionError)
+
+    txt = (txt or "").lower()
+    cashiers = []
+    for row in profile_doc.get("applicable_for_users") or []:
+        user = row.get("user")
+        if user and user not in cashiers and txt in user.lower():
+            cashiers.append(user)
+
+    start = cint(start)
+    page_len = cint(page_len)
+    if page_len > 0:
+        return cashiers[start:start + page_len]
+    return cashiers[start:]
 
 
 @frappe.whitelist()
