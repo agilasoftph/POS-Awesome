@@ -106,6 +106,13 @@ export default {
     },
     search_invoices() {
       const vm = this;
+      if ((vm.invoice_name || '').trim().length < 2) {
+        evntBus.$emit('show_mesage', {
+          text: 'Enter at least 2 characters of the invoice ID',
+          color: 'error',
+        });
+        return;
+      }
       frappe.call({
         method: 'posawesome.posawesome.api.posapp.search_invoices_for_return',
         args: {
@@ -122,24 +129,38 @@ export default {
     },
     submit_dialog() {
       if (this.selected.length > 0) {
-        const return_doc = this.selected[0];
-        const invoice_doc = {};
-        const items = [];
-        return_doc.items.forEach((item) => {
-          const new_item = { ...item };
-          new_item.qty = item.qty * -1;
-          new_item.stock_qty = item.stock_qty * -1;
-          new_item.amount = item.amount * -1;
-          items.push(new_item);
+        const vm = this;
+        frappe.call({
+          method: 'frappe.client.get',
+          args: {
+            doctype: 'Sales Invoice',
+            name: vm.selected[0].name,
+          },
+          callback: function (r) {
+            if (r.message) {
+              vm.load_return_invoice(r.message);
+            }
+          },
         });
-        invoice_doc.items = items;
-        invoice_doc.is_return = 1;
-        invoice_doc.return_against = return_doc.name;
-        invoice_doc.customer = return_doc.customer;
-        const data = { invoice_doc, return_doc };
-        evntBus.$emit('load_return_invoice', data);
-        this.invoicesDialog = false;
       }
+    },
+    load_return_invoice(return_doc) {
+      const invoice_doc = {};
+      const items = [];
+      return_doc.items.forEach((item) => {
+        const new_item = { ...item };
+        new_item.qty = item.qty * -1;
+        new_item.stock_qty = item.stock_qty * -1;
+        new_item.amount = item.amount * -1;
+        items.push(new_item);
+      });
+      invoice_doc.items = items;
+      invoice_doc.is_return = 1;
+      invoice_doc.return_against = return_doc.name;
+      invoice_doc.customer = return_doc.customer;
+      const data = { invoice_doc, return_doc };
+      evntBus.$emit('load_return_invoice', data);
+      this.invoicesDialog = false;
     },
     formtCurrency(value) {
       value = parseFloat(value);
