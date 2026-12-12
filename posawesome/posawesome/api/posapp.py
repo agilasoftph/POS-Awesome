@@ -492,20 +492,17 @@ def set_customer_info(fieldname, customer, value=""):
                          "customer_primary_contact", contact_doc.name)
 
 
+RETURN_SEARCH_MIN_LENGTH = 2
+RETURN_SEARCH_MAX_RESULTS = 20
+
+
 @frappe.whitelist()
 def search_invoices_for_return(invoice_name, company):
-    invoices_list = frappe.get_list(
-        "Sales Invoice",
-        filters={
-            "name": ["like", "%"+invoice_name+"%"],
-            "company": company,
-            "docstatus": 1
-        },
-        fields=["name"],
-        limit_page_length=0,
-        order_by='customer'
-    )
-    data = []
+    invoice_name = (invoice_name or "").strip()
+    # SQL LIKE wildcards would let a short input match the whole history.
+    searchable = invoice_name.replace("%", "").replace("_", "")
+    if len(searchable) < RETURN_SEARCH_MIN_LENGTH:
+        return []
     is_returned = frappe.get_all(
         "Sales Invoice",
         filters={
@@ -513,13 +510,21 @@ def search_invoices_for_return(invoice_name, company):
             "docstatus": 1
         },
         fields=["name"],
-        order_by='customer'
+        limit_page_length=1
     )
     if len(is_returned):
-        return data
-    for invoice in invoices_list:
-        data.append(frappe.get_doc("Sales Invoice", invoice["name"]))
-    return data
+        return []
+    return frappe.get_list(
+        "Sales Invoice",
+        filters={
+            "name": ["like", "%" + invoice_name + "%"],
+            "company": company,
+            "docstatus": 1
+        },
+        fields=["name", "customer", "posting_date", "grand_total"],
+        limit_page_length=RETURN_SEARCH_MAX_RESULTS,
+        order_by='customer'
+    )
 
 
 def get_version():
