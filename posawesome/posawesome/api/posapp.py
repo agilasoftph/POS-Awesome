@@ -212,13 +212,37 @@ def get_customer_names():
     return customers
 
 
+def is_return_like(is_return, items):
+    if cint(is_return):
+        return True
+    for item in items or []:
+        if flt(item.get("qty")) < 0 or flt(item.get("stock_qty")) < 0:
+            return True
+    return False
+
+
+def validate_return_allowed(pos_profile, is_return, items):
+    # The register only hides the return button, so the profile switch must be enforced here.
+    if not is_return_like(is_return, items):
+        return
+    if not pos_profile or not cint(frappe.get_value("POS Profile", pos_profile, "posa_allow_return")):
+        frappe.throw(
+            _("Returns are not allowed for POS Profile {0}").format(pos_profile or ""),
+            frappe.PermissionError,
+        )
+
+
 @frappe.whitelist()
 def save_draft_invoice(data):
     data = json.loads(data)
+    if data.get("doctype") != "Sales Invoice":
+        frappe.throw(_("Only Sales Invoices can be saved from POS"), frappe.PermissionError)
     invoice_doc = frappe.get_doc(data)
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.set_missing_values()
+    validate_return_allowed(
+        invoice_doc.get("pos_profile"), invoice_doc.get("is_return"), invoice_doc.get("items"))
     if invoice_doc.is_return and get_version() == 12:
         for payment in invoice_doc.payments:
             if payment.default == 1:
@@ -234,6 +258,10 @@ def save_draft_invoice(data):
 def update_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
+    validate_return_allowed(
+        invoice_doc.get("pos_profile"), invoice_doc.get("is_return"), invoice_doc.get("items"))
+    validate_return_allowed(
+        invoice_doc.get("pos_profile"), invoice_doc.get("is_return"), data.get("items"))
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
     invoice_doc.customer = data.get("customer")
@@ -254,6 +282,8 @@ def update_invoice(data):
 def submit_invoice(data):
     data = json.loads(data)
     invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
+    validate_return_allowed(
+        invoice_doc.get("pos_profile"), invoice_doc.get("is_return"), invoice_doc.get("items"))
     if data.get("loyalty_amount") > 0:
         invoice_doc.loyalty_amount = data.get("loyalty_amount")
         invoice_doc.redeem_loyalty_points = data.get("redeem_loyalty_points")
@@ -294,6 +324,8 @@ def submit_invoice(data):
 
 def submit_in_background_job(kwargs):
     invoice_doc = frappe.get_doc("Sales Invoice", kwargs)
+    validate_return_allowed(
+        invoice_doc.get("pos_profile"), invoice_doc.get("is_return"), invoice_doc.get("items"))
     invoice_doc.submit()
 
 
