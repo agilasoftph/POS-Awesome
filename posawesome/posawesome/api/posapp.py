@@ -193,12 +193,44 @@ def get_root_of(doctype):
 
 @frappe.whitelist()
 def get_items_groups():
-    return frappe.db.sql("""
-        select name 
-        from `tabItem Group`
-        where is_group = 0
-        order by name
-        LIMIT 0, 200 """, as_dict=1)
+    user = frappe.session.user
+    assigned_profiles = [
+        row.parent for row in frappe.get_all(
+            "POS Profile User",
+            filters={"parenttype": "POS Profile", "user": user},
+            fields=["parent"],
+        )
+    ]
+    if not assigned_profiles:
+        return []
+
+    profiles = [
+        row.name for row in frappe.get_all(
+            "POS Profile",
+            filters={"name": ["in", assigned_profiles], "disabled": 0},
+            fields=["name"],
+        )
+    ]
+    if not profiles:
+        return []
+
+    filters = {"is_group": 0}
+    profile_groups = frappe.get_all(
+        "POS Item Group",
+        filters={"parenttype": "POS Profile", "parent": ["in", profiles]},
+        fields=["parent", "item_group"],
+    )
+    # A profile with no item groups is unrestricted.
+    if len({row.parent for row in profile_groups}) == len(profiles):
+        filters["name"] = ["in", list({row.item_group for row in profile_groups})]
+
+    return frappe.get_list(
+        "Item Group",
+        filters=filters,
+        fields=["name"],
+        order_by="name asc",
+        limit_page_length=200,
+    )
 
 
 @frappe.whitelist()
