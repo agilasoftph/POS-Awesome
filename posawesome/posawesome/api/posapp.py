@@ -98,7 +98,9 @@ def update_opening_shift_data(data, pos_profile):
 @frappe.whitelist()
 def get_items(pos_profile):
     pos_profile = json.loads(pos_profile)
-    price_list = pos_profile.get("selling_price_list")
+    check_item_price_read_permission()
+    price_list = get_permitted_selling_price_list(
+        pos_profile.get("selling_price_list"))
 
     item_groups_list = []
     if pos_profile.get("item_groups"):
@@ -109,53 +111,37 @@ def get_items(pos_profile):
             else:
                 item_groups_list.append(group.get("item_group"))
 
-    conditon = ""
+    filters = {
+        "disabled": 0,
+        "is_sales_item": 1,
+        "is_fixed_asset": 0,
+    }
     if len(item_groups_list) > 0:
-        if len(item_groups_list) == 1:
-            conditon = "AND item_group = '{0}'".format(item_groups_list[0])
-        else:
-            conditon = "AND item_group in {0}".format(tuple(item_groups_list))
+        filters["item_group"] = ["in", item_groups_list]
 
     result = []
 
-    items_data = frappe.db.sql("""
-        SELECT
-            name AS item_code,
-            item_name,
-            description,
-            stock_uom,
-            image,
-            is_stock_item,
-            has_variants,
-            variant_of,
-            item_group,
-            idx as idx,
-            has_batch_no,
-            has_serial_no
-        FROM
-            `tabItem`
-        WHERE
-            disabled = 0
-                AND is_sales_item = 1
-                AND is_fixed_asset = 0
-                {0}
-        ORDER BY
-            name asc
-            """
-                               .format(
-                                   conditon
-                               ), as_dict=1)
+    items_data = frappe.get_list("Item",
+                                 filters=filters,
+                                 fields=[
+                                     "name as item_code",
+                                     "item_name",
+                                     "description",
+                                     "stock_uom",
+                                     "image",
+                                     "is_stock_item",
+                                     "has_variants",
+                                     "variant_of",
+                                     "item_group",
+                                     "idx",
+                                     "has_batch_no",
+                                     "has_serial_no"],
+                                 order_by="name asc",
+                                 limit_page_length=0)
 
     if items_data:
-        items = [d.item_code for d in items_data]
-        item_prices_data = frappe.get_all("Item Price",
-                                          fields=[
-                                              "item_code", "price_list_rate", "currency"],
-                                          filters={'price_list': price_list, 'item_code': ['in', items]})
-
-        item_prices = {}
-        for d in item_prices_data:
-            item_prices[d.item_code] = d
+        item_prices = get_permitted_item_prices(
+            price_list, [d.item_code for d in items_data])
 
         for item in items_data:
             item_code = item.item_code
@@ -408,13 +394,21 @@ def create_customer(customer_name, tax_id, mobile_no, email_id):
 
 @frappe.whitelist()
 def get_items_from_barcode(selling_price_list, currency, barcode):
+    check_item_price_read_permission()
+    price_list = get_permitted_selling_price_list(selling_price_list)
+
     search_item = frappe.get_all("Item Barcode", filters={
         "barcode": barcode}, fields=["parent", "barcode", "posa_uom"])
     if len(search_item) == 0:
         return ""
-    item_code = search_item[0].parent
-    item_list = frappe.get_all("Item", filters={"name": item_code}, fields=[
-        "name",
+
+    item_doc = frappe.get_doc("Item", search_item[0].parent)
+    if (cint(item_doc.get("disabled")) or not cint(item_doc.get("is_sales_item"))
+            or not frappe.has_permission("Item", "read", doc=item_doc)):
+        return ""
+
+    item_code = item_doc.name
+    item = frappe._dict({field: item_doc.get(field) for field in [
         "item_name",
         "description",
         "stock_uom",
@@ -424,29 +418,56 @@ def get_items_from_barcode(selling_price_list, currency, barcode):
         "variant_of",
         "item_group",
         "has_batch_no",
-        "has_serial_no"])
+        "has_serial_no"]})
+    item.name = item_code
 
-    if item_list[0]:
-        item = item_list[0]
-        item_prices_data = frappe.get_all("Item Price",
-                                          fields=[
-                                              "item_code", "price_list_rate", "currency"],
-                                          filters={'price_list': selling_price_list, 'item_code': item_code})
+    item_prices_data = get_permitted_item_prices(price_list, [item_code])
 
-        item_price = 0
-        if len(item_prices_data):
-            item_price = item_prices_data[0].get("price_list_rate")
-            currency = item_prices_data[0].get("currency")
+    item_price = 0
+    if item_code in item_prices_data:
+        item_price = item_prices_data[item_code].get("price_list_rate")
+        currency = item_prices_data[item_code].get("currency")
 
-        item.update({
-            'rate': item_price,
-            'currency': currency,
-            'item_code': item_code,
-            'barcode': barcode,
-            'actual_qty': 0,
-            'item_barcode': search_item,
-        })
-        return item
+    item.update({
+        'rate': item_price,
+        'currency': currency,
+        'item_code': item_code,
+        'barcode': barcode,
+        'actual_qty': 0,
+        'item_barcode': [row for row in search_item if row.parent == item_code],
+    })
+    return item
+
+
+def check_item_price_read_permission():
+    frappe.has_permission("Item", "read", throw=True)
+    frappe.has_permission("Item Price", "read", throw=True)
+
+
+def get_permitted_selling_price_list(price_list):
+    price_lists = []
+    if price_list:
+        price_lists = frappe.get_list("Price List", filters={
+            "name": price_list, "enabled": 1, "selling": 1}, fields=["name"])
+    if not price_lists or price_lists[0].name != price_list:
+        frappe.throw(_("Not permitted to use Price List {0}").format(
+            price_list), frappe.PermissionError)
+    return price_lists[0].name
+
+
+def get_permitted_item_prices(price_list, item_codes):
+    if not item_codes:
+        return {}
+    item_codes = set(item_codes)
+    item_prices_data = frappe.get_list("Item Price",
+                                       fields=[
+                                           "item_code", "price_list", "price_list_rate", "currency"],
+                                       filters={'price_list': price_list, 'item_code': ['in', list(item_codes)]})
+    item_prices = {}
+    for d in item_prices_data:
+        if d.price_list == price_list and d.item_code in item_codes and d.item_code not in item_prices:
+            item_prices[d.item_code] = d
+    return item_prices
 
 
 @frappe.whitelist()
