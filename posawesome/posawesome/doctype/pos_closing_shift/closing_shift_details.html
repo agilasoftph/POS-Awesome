@@ -13,15 +13,15 @@
 								<tbody>
 									<tr>
 										<td class="text-left font-bold">{{ _('Grand Total') }}</td>
-										<td class='text-right'> {{ frappe.utils.fmt_money(data.grand_total or '', currency=currency) }}</td>
+										<td class='text-right'> {{ frappe.utils.fmt_money(data.grand_total or '', currency=currency) | e }}</td>
 									</tr>
 									<tr>
 										<td class="text-left font-bold">{{ _('Net Total') }}</td>
-										<td class='text-right'> {{ frappe.utils.fmt_money(data.net_total or '', currency=currency) }}</td>
+										<td class='text-right'> {{ frappe.utils.fmt_money(data.net_total or '', currency=currency) | e }}</td>
 									</tr>
 									<tr>
 										<td class="text-left font-bold">{{ _('Total Quantity') }}</td>
-										<td class='text-right'>{{ data.total_quantity or '' }}</td>
+										<td class='text-right'>{{ (data.total_quantity or '') | e }}</td>
 									</tr>
 
 							</tbody>
@@ -44,8 +44,8 @@
 								<tbody>
 								{% for d in data.payment_reconciliation %}
 									<tr>
-										<td class="text-left">{{ d.mode_of_payment }}</td>
-										<td class='text-right'> {{ frappe.utils.fmt_money(d.expected_amount - d.opening_amount, currency=currency) }}</td>
+										<td class="text-left">{{ d.mode_of_payment | e }}</td>
+										<td class='text-right'> {{ frappe.utils.fmt_money(d.expected_amount - d.opening_amount, currency=currency) | e }}</td>
 									</tr>
 								{% endfor %}
 							</tbody>
@@ -70,9 +70,9 @@
 								<tbody>
 								{% for d in data.taxes %}
 									<tr>
-										<td class="text-left">{{ d.account_head }}</td>
-										<td class="text-left">{{ d.rate }} %</td>
-										<td class='text-right'> {{ frappe.utils.fmt_money(d.amount, currency=currency) }}</td>
+										<td class="text-left">{{ d.account_head | e }}</td>
+										<td class="text-left">{{ d.rate | e }} %</td>
+										<td class='text-right'> {{ frappe.utils.fmt_money(d.amount, currency=currency) | e }}</td>
 									</tr>
 								{% endfor %}
 							</tbody>
